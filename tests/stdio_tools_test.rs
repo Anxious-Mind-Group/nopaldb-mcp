@@ -48,6 +48,13 @@ async fn fixture(dir: &Path) {
             .unwrap();
     }
     graph.create_index("Doc", "body", IndexType::FullText).await.unwrap();
+    // Una nota con su propio índice: con dos índices full-text, `search_hybrid`
+    // sin `label` ni `labels` ya no adivina cuál usar.
+    graph
+        .add_node(Node::new("Nota").with_property("name", s("n0")).with_property("texto", s("cactus en maceta")))
+        .await
+        .unwrap();
+    graph.create_index("Nota", "texto", IndexType::FullText).await.unwrap();
     graph.import_turtle(FLORA).await.unwrap();
     graph.close().await.unwrap();
 }
@@ -248,6 +255,16 @@ fn check_read_tools(srv: &mut Server) {
     let hy = srv.call("search_hybrid", json!({ "text": "cactus", "label": "Doc" }));
     let hits = hy["structuredContent"]["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1, "{hy}");
+    let hl = srv.call("search_hybrid", json!({ "text": "cactus", "labels": ["Doc", "Nota"] }));
+    let hits = hl["structuredContent"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "un resultado de cada label: {hl}");
+    assert!(hits.iter().all(|h| h["text_rank"] == 0), "{hl}");
+    let guess = srv.call_raw("search_hybrid", json!({ "text": "cactus" }));
+    assert_eq!(guess["isError"], true, "{guess}");
+    assert!(text_of(&guess).contains("several full-text indexes"), "{guess}");
+    let both = srv.call_raw("search_hybrid", json!({ "text": "cactus", "label": "Doc", "labels": ["Nota"] }));
+    assert_eq!(both["isError"], true, "{both}");
+    assert!(text_of(&both).contains("not both"), "{both}");
     let hv = srv.call("search_hybrid", json!({ "vector": [0.0, 0.0, 1.0], "model": "m", "k": 1 }));
     assert_eq!(hv["structuredContent"]["hits"].as_array().unwrap().len(), 1, "{hv}");
 

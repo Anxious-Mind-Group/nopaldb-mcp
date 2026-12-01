@@ -116,7 +116,7 @@ nopaldb migrate /ruta/base_sled /ruta/base_redb
 
 **Búsqueda y algoritmos**
 
-- `search_hybrid` — RRF de full-text (tantivy) + vectorial (HNSW)
+- `search_hybrid` — RRF de full-text (tantivy) + vectorial (HNSW); `labels` busca varios labels en un solo ranking, cada uno con su índice full-text
 - `similar_nodes` — vecinos semánticos por embedding (HNSW)
 - `run_pagerank` — top-N nodos por PageRank, con filtro opcional por label
 

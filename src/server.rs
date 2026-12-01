@@ -113,9 +113,13 @@ pub struct SearchHybridInput {
     pub ef: Option<usize>,
     /// Restrict to this node label.
     pub label: Option<String>,
+    /// Search these labels as one ranking, each with its own full-text index
+    /// (instead of `label`, and without `text_index`).
+    pub labels: Option<Vec<String>>,
     /// Restrict to these property equalities (JSON object, AND).
     pub props: Option<serde_json::Map<String, serde_json::Value>>,
-    /// Fulltext index name; auto-discovered if omitted.
+    /// Fulltext index name. If omitted, the only full-text index (of `label`, if
+    /// given) is used; none or several is an error that names them.
     pub text_index: Option<String>,
 }
 
@@ -571,11 +575,12 @@ impl NopalMcpServer {
 
     #[tool(description = "Hybrid search: Reciprocal Rank Fusion of full-text (tantivy) and vector \
         (HNSW) retrieval, with an optional label/property filter. Provide `text` and/or \
-        `vector`+`model`. Returns ranked hits {node_id, score, text_rank, vector_rank}. \
+        `vector`+`model`. `labels` searches several labels as one ranking, each with its own \
+        full-text index, so every label's best text hit can reach the top. Returns ranked hits {node_id, score, text_rank, vector_rank}. \
         Full-text needs an index created via `create index on <Label>(<prop>) type fulltext`.")]
     async fn search_hybrid(
         &self,
-        Parameters(SearchHybridInput { text, vector, model, k, ef, label, props, text_index }): Parameters<
+        Parameters(SearchHybridInput { text, vector, model, k, ef, label, labels, props, text_index }): Parameters<
             SearchHybridInput,
         >,
     ) -> Result<CallToolResult, McpError> {
@@ -584,6 +589,9 @@ impl NopalMcpServer {
             (None, None) => None,
             _ => return Ok(tool_error("provide both 'vector' and 'model', or neither")),
         };
+        if label.is_some() && labels.is_some() {
+            return Ok(tool_error("provide 'label' or 'labels', not both"));
+        }
         let filter = if label.is_some() || props.as_ref().is_some_and(|m| !m.is_empty()) {
             let mut f = nopaldb::HybridFilter { label, props: Vec::new() };
             if let Some(p) = props {
@@ -607,7 +615,11 @@ impl NopalMcpServer {
             // Todo el grafo; el filtro solo lo reduce.
             candidates: nopaldb::CandidateSet::All,
         };
-        match self.graph.search_hybrid(q).await {
+        let hits = match labels {
+            Some(labels) => self.graph.search_hybrid_labels(q, &labels).await,
+            None => self.graph.search_hybrid(q).await,
+        };
+        match hits {
             Ok(hits) => {
                 let arr: Vec<_> = hits
                     .iter()

@@ -150,3 +150,5 @@ Este repositorio nació como la app `nopaldb-mcp` dentro de [sharop/nopaldb](htt
 [MPL-2.0](LICENSE), la misma que la biblioteca `nopaldb`. Copyright © 2026 Jose Antonio Mancilla y Sergio Haro.
 
 El código hasta la 0.7.2 se distribuyó bajo AGPL-3.0-only y esas versiones conservan esa licencia.
+
+NopalDB™ y el logo de NopalDB son marcas y no se licencian bajo MPL-2.0. Ver [TRADEMARKS.md](TRADEMARKS.md).

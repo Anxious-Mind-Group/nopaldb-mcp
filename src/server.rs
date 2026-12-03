@@ -1,7 +1,7 @@
-// NopalDB MCP Server — Phase G (stdio/sse, 15 tools + Defensive Architecture)
+// NopalDB MCP Server — Phase G (stdio/sse, 23 tools + Defensive Architecture)
 //
 // Tools: graph_query, schema_info, get_node, get_neighbors, find_path,
-//        run_pagerank, similar_nodes, schema_by_kind,
+//        run_pagerank, similar_nodes, search_hybrid, resolve_anchors, schema_by_kind,
 //        classify_node, list_instances, list_subclasses,
 //        export_context_arrow, index_project_structure, record_episodic_event,
 //        validate_and_commit_pr_context
@@ -26,6 +26,8 @@ use crate::tools::{
 
 const MAX_ROWS: usize = 1000;
 const DEFAULT_ROWS: u32 = 100;
+/// Most candidates `resolve_anchors` fetches and returns.
+const MAX_POOL: usize = 100;
 
 /// Parse a link JSON object into a `LinkSpec` for the upsert tool.
 fn parse_link_json(v: &serde_json::Value) -> Result<nopaldb::LinkSpec, String> {
@@ -120,6 +122,29 @@ pub struct SearchHybridInput {
     pub props: Option<serde_json::Map<String, serde_json::Value>>,
     /// Fulltext index name. If omitted, the only full-text index (of `label`, if
     /// given) is used; none or several is an error that names them.
+    pub text_index: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ResolveAnchorsInput {
+    /// The text that names the entities (a question, a sentence).
+    pub text: String,
+    /// The label of the entities. Needs a full-text index on their name.
+    pub label: String,
+    /// How many candidates become anchors: "top" (the first `n`, default),
+    /// "relative" (BM25 at least `ratio` × the first one's) or "gap" (stops at
+    /// the first drop below `ratio` × the previous one).
+    pub cutoff: Option<String>,
+    /// For "top": how many anchors (default 2).
+    pub n: Option<usize>,
+    /// For "relative" and "gap": a ratio in (0, 1].
+    pub ratio: Option<f32>,
+    /// Hard cap on anchors, applied after the cutoff (default 5).
+    pub max_anchors: Option<usize>,
+    /// Candidates fetched and judged, anchors and discarded together (default 10,
+    /// at most 100).
+    pub pool: Option<usize>,
+    /// Full-text index name, when the label has several.
     pub text_index: Option<String>,
 }
 
@@ -638,7 +663,104 @@ impl NopalMcpServer {
         }
     }
 
-    #[tool(description = "Return the graph schema: labels, edge types, node count, edge count. \
+    #[tool(description = "Resolve the entities a text names: a full-text (BM25) search over the \
+        nodes of `label`, then a cutoff decides how many candidates become anchors to start a \
+        traversal from. Returns {anchors, discarded, cutoff, text_index}; each candidate has \
+        {node_id, text_score, rank, properties}, and each discarded one a `reason` \
+        (below_cutoff or over_max_anchors). The default keeps the top 2. Read `discarded` to \
+        revise the choice: a near-homonym can outscore the right entity. No typo correction \
+        or aliases beyond the index analyzer.")]
+    async fn resolve_anchors(
+        &self,
+        Parameters(ResolveAnchorsInput { text, label, cutoff, n, ratio, max_anchors, pool, text_index }): Parameters<
+            ResolveAnchorsInput,
+        >,
+    ) -> Result<CallToolResult, McpError> {
+        let rule = match (cutoff.as_deref().unwrap_or("top"), ratio) {
+            ("top", _) => nopaldb::AnchorCutoff::Top(n.unwrap_or(2)),
+            ("relative", Some(r)) => nopaldb::AnchorCutoff::RelativeToTop(r),
+            ("gap", Some(r)) => nopaldb::AnchorCutoff::Gap(r),
+            (c @ ("relative" | "gap"), None) => return Ok(tool_error(format!("cutoff \"{c}\" needs 'ratio'"))),
+            (other, _) => {
+                return Ok(tool_error(format!(
+                    "cutoff must be \"top\", \"relative\" or \"gap\", got \"{other}\""
+                )));
+            }
+        };
+        let mut q = nopaldb::AnchorQuery::new(text, label);
+        q.cutoff = rule;
+        q.max_anchors = max_anchors.unwrap_or(5);
+        // Cada candidato lleva sus propiedades: el pool se acota como las filas
+        // de `graph_query`.
+        q.pool = pool.unwrap_or(10).min(MAX_POOL);
+        q.max_anchors = q.max_anchors.min(MAX_POOL);
+        q.text_index = text_index;
+        let report = match self.graph.resolve_anchors(q).await {
+            Ok(r) => r,
+            Err(e) => return Ok(tool_error(e)),
+        };
+
+        // Las propiedades de cada candidato: el modelo necesita ver a quién
+        // apunta cada id para revisar el corte, sin una llamada por nodo.
+        let ids: Vec<NodeId> = report
+            .anchors
+            .iter()
+            .chain(report.discarded.iter().map(|(a, _)| a))
+            .map(|a| a.node_id)
+            .collect();
+        let nodes = match self.graph.get_nodes(&ids).await {
+            Ok(nodes) => nodes,
+            Err(e) => return Ok(tool_error(e)),
+        };
+        let props: std::collections::HashMap<NodeId, serde_json::Value> = nodes
+            .into_iter()
+            .flatten()
+            .map(|node| {
+                let obj: serde_json::Map<String, serde_json::Value> = node
+                    .properties
+                    .iter()
+                    .map(|(k, v)| (k.clone(), crate::tools::pv_to_json(v)))
+                    .collect();
+                (node.id, serde_json::Value::Object(obj))
+            })
+            .collect();
+        let candidate = |a: &nopaldb::Anchor| {
+            json!({
+                "node_id": a.node_id.to_string(),
+                "text_score": a.text_score,
+                "rank": a.rank,
+                "properties": props.get(&a.node_id).cloned().unwrap_or(serde_json::Value::Null),
+            })
+        };
+        let anchors: Vec<_> = report.anchors.iter().map(candidate).collect();
+        let discarded: Vec<_> = report
+            .discarded
+            .iter()
+            .map(|(a, why)| {
+                let mut c = candidate(a);
+                c["reason"] = json!(match why {
+                    nopaldb::DiscardReason::OverMaxAnchors => "over_max_anchors",
+                    _ => "below_cutoff",
+                });
+                c
+            })
+            .collect();
+        let cut = match report.cutoff {
+            nopaldb::AnchorCutoff::Top(n) => json!({ "rule": "top", "n": n }),
+            nopaldb::AnchorCutoff::RelativeToTop(r) => json!({ "rule": "relative", "ratio": r }),
+            nopaldb::AnchorCutoff::Gap(r) => json!({ "rule": "gap", "ratio": r }),
+            _ => json!({ "rule": format!("{:?}", report.cutoff) }),
+        };
+        Ok(CallToolResult::structured(json!({
+            "anchors": anchors,
+            "discarded": discarded,
+            "cutoff": cut,
+            "text_index": report.text_index,
+        })))
+    }
+
+    #[tool(description = "Return the graph schema: labels, edge types, node count, edge count, \
+        and the property keys of each label (`properties`, label → sorted keys). \
         No arguments required.")]
     async fn schema_info(
         &self,
@@ -680,8 +802,27 @@ impl NopalMcpServer {
             .and_then(|r| r.rows().first().and_then(|row| row.get_int("total")))
             .unwrap_or(0);
 
+        // Las claves de propiedad de cada label: sin ellas el modelo adivina
+        // (`name` en vez de `nombre`) y gasta consultas en averiguarlo. Unión
+        // sobre los nodos del label, no una muestra: una clave que solo tienen
+        // unos cuantos nodos también cuenta. Sin los nodos de clase OWL, que
+        // `(n:Label)` no lee: sus claves (`iri`) no se pueden consultar así.
+        // Lee cada nodo de cada label en cada llamada; en una base grande
+        // esto pesa más que el resto de la tool.
+        let mut properties = serde_json::Map::new();
+        for label in labels.iter().filter_map(|l| l.as_str()) {
+            let Ok(nodes) = self.graph.get_nodes_by_label(label).await else { continue };
+            let keys: std::collections::BTreeSet<&str> = nodes
+                .iter()
+                .filter(|n| n.kind != nopaldb::types::NodeKind::Class)
+                .flat_map(|n| n.properties.keys().map(String::as_str))
+                .collect();
+            properties.insert(label.to_string(), json!(keys));
+        }
+
         Ok(CallToolResult::structured(json!({
             "labels":      labels,
+            "properties":  properties,
             "edge_types":  edge_types,
             "node_count":  node_count,
             "edge_count":  edge_count,
@@ -1773,7 +1914,9 @@ impl ServerHandler for NopalMcpServer {
                  IMPORTANT: call 'nql_syntax' FIRST to learn correct NQL syntax before writing queries. \
                  NQL is NOT Cypher — it uses 'add' (not 'create'), 'find' (not 'match'); \
                  for a read-only Cypher query (MATCH ... RETURN ...) use 'cypher_query', which translates it to NQL. \
-                 Start with 'schema_info' or 'schema_by_kind' to discover labels and edge types. \
+                 Start with 'schema_info' or 'schema_by_kind' to discover labels, their property keys and edge types. \
+                 To find the entities a question names, use 'resolve_anchors' (full-text over their names) \
+                 and check its 'discarded' candidates before walking from the anchors. \
                  Use 'graph_query' for arbitrary NQL, 'get_node'/'get_neighbors' for \
                  targeted lookup, 'find_path' for shortest paths, \
                  'run_pagerank' for influence ranking, 'similar_nodes' for \

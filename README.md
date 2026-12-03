@@ -82,6 +82,9 @@ Dos matices del motor: abrir la base aplica migraciones pendientes y reproduce e
 
 | nopaldb-mcp | Motor `nopaldb` | Formato de la base |
 |---|---|---|
+| 0.12.x | 0.11.11 o posterior (0.11.x) | redb |
+| 0.11.x | 0.11.9 o posterior (0.11.x) | redb |
+| 0.10.x | 0.11.5 o posterior (0.11.x) | redb |
 | 0.9.x | 0.11.0 o posterior (0.11.x) | redb |
 | 0.6.x – 0.8.x | 0.10.16 o posterior (0.10.x) | redb |
 | 0.5.x | 0.5.x | sled |
@@ -100,7 +103,7 @@ nopaldb migrate /ruta/base_sled /ruta/base_redb
 - `graph_query` — ejecuta NQL (FIND, EXPLAIN; ADD/UPDATE/DELETE/UPSERT y `create [unique] index` si el servidor no corre con `--readonly`). `upsert` encuentra o crea cada nodo por una propiedad con índice único y cada arista por (origen, tipo, destino), así que conecta nodos existentes sin duplicarlos; `explain upsert` pasa también en solo lectura. El resultado de una escritura trae `nodes_unchanged` y `matched_ids`
 - `cypher_query` — Cypher de solo lectura (`MATCH … WHERE … RETURN … ORDER BY … SKIP … LIMIT`), traducido a NQL y ejecutado como `graph_query`; el resultado trae en `nql` la consulta NQL que corrió. Las escrituras, `OPTIONAL MATCH`, `WITH`, los parámetros y las funciones sin equivalente en NQL son un error que nombra la parte; las diferencias con Cypher están en [CYPHER.md](https://github.com/sharop/nopaldb/blob/main/docs/es/CYPHER.md) de nopaldb
 - `nql_syntax` — referencia de sintaxis NQL, filtrable por tipo de sentencia
-- `schema_info` — labels, tipos de arista, conteos de nodos y aristas
+- `schema_info` — labels, las claves de propiedad de cada label (`properties`), tipos de arista, conteos de nodos y aristas
 - `schema_by_kind` — esquema agrupado por label con conteos por frecuencia
 
 **Nodos y traversal**
@@ -117,6 +120,7 @@ nopaldb migrate /ruta/base_sled /ruta/base_redb
 **Búsqueda y algoritmos**
 
 - `search_hybrid` — RRF de full-text (tantivy) + vectorial (HNSW); `labels` busca varios labels en un solo ranking, cada uno con su índice full-text
+- `resolve_anchors` — las entidades que nombra un texto: búsqueda full-text (BM25) sobre los nodos de un label y un corte que decide cuántos candidatos quedan como anclas (`top`, por defecto 2; `relative` o `gap` con `ratio`). Devuelve también los candidatos descartados, con su razón y sus propiedades, para revisar la elección
 - `similar_nodes` — vecinos semánticos por embedding (HNSW)
 - `run_pagerank` — top-N nodos por PageRank, con filtro opcional por label
 

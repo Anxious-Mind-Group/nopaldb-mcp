@@ -55,6 +55,11 @@ async fn fixture(dir: &Path) {
         .await
         .unwrap();
     graph.create_index("Nota", "texto", IndexType::FullText).await.unwrap();
+    // Lugares con nombres que comparten palabras, para `resolve_anchors`.
+    for nombre in ["Rio Bravo", "Rio Verde", "Monte Bravo", "Valle Hondo"] {
+        graph.add_node(Node::new("Lugar").with_property("nombre", s(nombre))).await.unwrap();
+    }
+    graph.create_index("Lugar", "nombre", IndexType::FullText).await.unwrap();
     graph.import_turtle(FLORA).await.unwrap();
     graph.close().await.unwrap();
 }
@@ -165,7 +170,7 @@ fn names(rows: &Value, key: &str) -> Vec<String> {
     v
 }
 
-const ALL_TOOLS: [&str; 22] = [
+const ALL_TOOLS: [&str; 23] = [
     "classify_node",
     "cypher_query",
     "delete_node",
@@ -181,6 +186,7 @@ const ALL_TOOLS: [&str; 22] = [
     "nql_syntax",
     "record_episodic_event",
     "rename_project_entity",
+    "resolve_anchors",
     "run_pagerank",
     "schema_by_kind",
     "schema_info",
@@ -219,6 +225,18 @@ fn check_read_tools(srv: &mut Server) {
     assert!(labels.contains(&json!("Persona")) && labels.contains(&json!("Doc")), "{si}");
     assert!(si["structuredContent"]["edge_types"].as_array().unwrap().contains(&json!("CONOCE")), "{si}");
     assert!(si["structuredContent"]["node_count"].as_i64().unwrap() >= 5);
+    // Las claves de cada label, ordenadas: el modelo no tiene que adivinar
+    // `name` o `nombre`.
+    let props = &si["structuredContent"]["properties"];
+    assert_eq!(props["Doc"], json!(["body", "name"]), "{si}");
+    assert_eq!(props["Lugar"], json!(["nombre"]), "{si}");
+    assert_eq!(props["Persona"], json!(["name"]), "{si}");
+    // Los nodos de clase de la ontología no aportan claves: `(n:Planta)` no
+    // los lee. Pino solo tiene su nodo de clase.
+    let planta = srv.call("graph_query", json!({ "query": "find n.name from (n:Planta) order by n.name" }));
+    assert_eq!(names(&planta["structuredContent"]["rows"], "n.name"), ["musgo"], "{planta}");
+    assert_eq!(props["Planta"], json!(["iri", "name"]), "{si}");
+    assert_eq!(props["Pino"], json!([]), "{si}");
     let sk = srv.call("schema_by_kind", json!({}));
     let personas = sk["structuredContent"]["by_label"]
         .as_array()
@@ -267,6 +285,37 @@ fn check_read_tools(srv: &mut Server) {
     assert!(text_of(&both).contains("not both"), "{both}");
     let hv = srv.call("search_hybrid", json!({ "vector": [0.0, 0.0, 1.0], "model": "m", "k": 1 }));
     assert_eq!(hv["structuredContent"]["hits"].as_array().unwrap().len(), 1, "{hv}");
+
+    // Anclas: el que nombra las dos palabras primero, y el resto del pool
+    // descartado con su razón.
+    let ra = srv.call("resolve_anchors", json!({ "text": "el rio bravo", "label": "Lugar" }));
+    let r = &ra["structuredContent"];
+    let anchors = r["anchors"].as_array().unwrap();
+    assert_eq!(anchors.len(), 2, "{ra}");
+    assert_eq!(anchors[0]["properties"]["nombre"], "Rio Bravo", "{ra}");
+    assert_eq!(anchors[0]["rank"], 0, "{ra}");
+    assert!(anchors[0]["text_score"].as_f64().unwrap() > anchors[1]["text_score"].as_f64().unwrap(), "{ra}");
+    let discarded = r["discarded"].as_array().unwrap();
+    assert_eq!(discarded.len(), 1, "Valle Hondo no comparte palabras: {ra}");
+    assert_eq!(discarded[0]["reason"], "below_cutoff", "{ra}");
+    assert_eq!(r["cutoff"], json!({ "rule": "top", "n": 2 }), "{ra}");
+    assert!(r["text_index"].as_str().is_some_and(|i| !i.is_empty()), "{ra}");
+    let capped = srv.call("resolve_anchors", json!({ "text": "rio bravo", "label": "Lugar", "max_anchors": 1 }));
+    let r = &capped["structuredContent"];
+    assert_eq!(r["anchors"].as_array().unwrap().len(), 1, "{capped}");
+    let reasons: Vec<_> = r["discarded"].as_array().unwrap().iter().map(|d| d["reason"].clone()).collect();
+    assert_eq!(reasons, [json!("over_max_anchors"), json!("below_cutoff")], "{capped}");
+    let rel = srv.call(
+        "resolve_anchors",
+        json!({ "text": "rio bravo", "label": "Lugar", "cutoff": "relative", "ratio": 0.99 }),
+    );
+    assert_eq!(rel["structuredContent"]["anchors"].as_array().unwrap().len(), 1, "{rel}");
+    assert_eq!(rel["structuredContent"]["cutoff"]["rule"], "relative", "{rel}");
+    let no_ratio = srv.call_raw("resolve_anchors", json!({ "text": "rio", "label": "Lugar", "cutoff": "gap" }));
+    assert_eq!(no_ratio["isError"], true, "{no_ratio}");
+    assert!(text_of(&no_ratio).contains("ratio"), "{no_ratio}");
+    let no_index = srv.call_raw("resolve_anchors", json!({ "text": "ana", "label": "Persona" }));
+    assert_eq!(no_index["isError"], true, "Persona no tiene índice full-text: {no_index}");
 
     // Ontología.
     let c = srv.call("classify_node", json!({ "name": "roble", "class": "Planta" }));

@@ -82,7 +82,8 @@ Dos matices del motor: abrir la base aplica migraciones pendientes y reproduce e
 
 | nopaldb-mcp | Motor `nopaldb` | Formato de la base |
 |---|---|---|
-| 0.12.x | 0.11.11 o posterior (0.11.x) | redb |
+| 0.12.1 | 0.11.15 o posterior (0.11.x) | redb |
+| 0.12.0 | 0.11.11 o posterior (0.11.x) | redb |
 | 0.11.x | 0.11.9 o posterior (0.11.x) | redb |
 | 0.10.x | 0.11.5 o posterior (0.11.x) | redb |
 | 0.9.x | 0.11.0 o posterior (0.11.x) | redb |

@@ -854,6 +854,8 @@ impl NopalMcpServer {
                 "find distinct b.name from (a:Person)-[:KNOWS]->{1,2}(b:Person)",
                 "find distinct b.name from (a:Person)<->{1,3}(b)",
                 "find b.name, r.type from (a:Person)-[r:KNOWS|LIKES]->(b)",
+                "find n.name from (n:Person) where not exists((n)-[:KNOWS]->(:Person))",
+                "find n.name from (n:Person) where n.name starts with \"A\" and n.email is not null",
             ]),
             ("add", "add_stmt", vec![
                 "add (n:Person { name: \"Alice\", age: 30 })",
@@ -911,6 +913,8 @@ impl NopalMcpServer {
         output.push_str("  - Aristas: `-[:TYPE]->`, `<-[:TYPE]-`, `-[r:TYPE]->`; ambas direcciones: `<-[:TYPE]->`\n");
         output.push_str("  - Unión de tipos: `-[:A|B]->` sigue una arista de cualquiera de los tipos (también con `{1,3}`); solo en lecturas, `add` y `upsert` la rechazan\n");
         output.push_str("  - Longitud variable: `-[:TYPE]->{1,3}` o `->{1,3}` (el `*1..3` de Cypher NO es NQL; el límite superior es obligatorio)\n");
+        output.push_str("  - \"Los que no tienen…\": `where not exists((a)-[:TYPE]->(:Label))` (y `exists(...)`). Un salto: un extremo es una variable del `from`, el otro va sin nombre, `()` o `(:Label {prop: value})`; solo en el `where`\n");
+        output.push_str("  - Texto: `contains`, `starts with`, `ends with` (distingue mayúsculas); nulos: `x is null`, `x is not null`; `<>` es `!=`\n");
         output.push_str("  - Tipo de una arista: `r.type` (no `r.label`)\n\n");
 
         for (name, rule_name, examples) in &sections {

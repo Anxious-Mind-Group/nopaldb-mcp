@@ -218,7 +218,23 @@ fn check_read_tools(srv: &mut Server) {
     let w = srv.call_raw("cypher_query", json!({ "query": "CREATE (p:Persona {name: 'eva'})" }));
     assert_eq!(w["isError"], json!(true), "{w}");
     assert!(text_of(&w).contains("read-only"), "{w}");
-    let syn = srv.call("nql_syntax", json!({ "statement": "find" }));
+    // "Los que no tienen…" (nopaldb 0.11.15): ana → beto → carla.
+    let sin = srv.call(
+        "graph_query",
+        json!({ "query": "find p.name from (p:Persona) where not exists((p)-[:CONOCE]->(:Persona)) order by p.name" }),
+    );
+    assert_eq!(names(&sin["structuredContent"]["rows"], "p.name"), ["carla"], "{sin}");
+    let con = srv.call(
+        "graph_query",
+        json!({ "query": "find p.name from (p:Persona) where exists((p)<-[:CONOCE]-()) order by p.name" }),
+    );
+    assert_eq!(names(&con["structuredContent"]["rows"], "p.name"), ["beto", "carla"], "{con}");
+    let cy_sin = srv.call(
+        "cypher_query",
+        json!({ "query": "MATCH (p:Persona) WHERE NOT (p)-[:CONOCE]->() RETURN p.name ORDER BY p.name" }),
+    );
+    assert_eq!(names(&cy_sin["structuredContent"]["rows"], "p.name"), ["carla"], "{cy_sin}");
+    let syn =srv.call("nql_syntax", json!({ "statement": "find" }));
     assert!(!text_of(&syn).is_empty() || !syn["structuredContent"].is_null(), "nql_syntax: {syn}");
     let si = srv.call("schema_info", json!({}));
     let labels = si["structuredContent"]["labels"].as_array().unwrap();

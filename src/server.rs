@@ -1,7 +1,8 @@
-// NopalDB MCP Server — Phase G (stdio/sse, 23 tools + Defensive Architecture)
+// NopalDB MCP Server — Phase G (stdio/sse, 25 tools + Defensive Architecture)
 //
 // Tools: graph_query, schema_info, get_node, get_neighbors, find_path,
-//        run_pagerank, similar_nodes, search_hybrid, resolve_anchors, schema_by_kind,
+//        run_pagerank, similar_nodes, search_hybrid, resolve_anchors, run_step, probe,
+//        schema_by_kind,
 //        classify_node, list_instances, list_subclasses,
 //        export_context_arrow, index_project_structure, record_episodic_event,
 //        validate_and_commit_pr_context
@@ -28,6 +29,71 @@ const MAX_ROWS: usize = 1000;
 const DEFAULT_ROWS: u32 = 100;
 /// Most candidates `resolve_anchors` fetches and returns.
 const MAX_POOL: usize = 100;
+
+/// Most targets `run_step` returns, and its default.
+const MAX_TARGETS: usize = 1000;
+const DEFAULT_TARGETS: usize = 100;
+
+/// Parse node ids (UUID strings) for `run_step`, `probe` and `within`.
+fn parse_node_ids(ids: &[String], field: &str) -> Result<Vec<NodeId>, String> {
+    let bad: Vec<&str> = ids.iter().filter(|s| s.parse::<NodeId>().is_err()).map(String::as_str).collect();
+    if !bad.is_empty() {
+        return Err(format!(
+            "'{field}' takes node ids (UUID strings), got {bad:?}; get ids from graph_query (n.id) or resolve_anchors (node_id)"
+        ));
+    }
+    Ok(ids.iter().filter_map(|s| s.parse().ok()).collect())
+}
+
+/// "out" / "in" / "both", or the tool's default.
+fn parse_direction(d: Option<&str>, default: nopaldb::Direction) -> Result<nopaldb::Direction, String> {
+    match d {
+        None => Ok(default),
+        Some("out") => Ok(nopaldb::Direction::Outgoing),
+        Some("in") => Ok(nopaldb::Direction::Incoming),
+        Some("both") => Ok(nopaldb::Direction::Both),
+        Some(other) => Err(format!("direction must be \"out\", \"in\" or \"both\", got \"{other}\"")),
+    }
+}
+
+fn direction_str(d: nopaldb::Direction) -> &'static str {
+    match d {
+        nopaldb::Direction::Outgoing => "out",
+        nopaldb::Direction::Incoming => "in",
+        nopaldb::Direction::Both => "both",
+    }
+}
+
+/// `edge_ids` and `edge_where` into one `EdgeFilter`: every condition must
+/// hold. `edge_where` maps a property to its allowed values.
+fn parse_edge_filter(
+    edge_ids: Option<&[String]>,
+    edge_where: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<Option<nopaldb::EdgeFilter>, String> {
+    let mut filter: Option<nopaldb::EdgeFilter> = None;
+    if let Some(ids) = edge_ids {
+        let bad: Vec<&str> = ids.iter().filter(|s| s.parse::<nopaldb::types::EdgeId>().is_err()).map(String::as_str).collect();
+        if !bad.is_empty() {
+            return Err(format!("'edge_ids' takes edge ids (UUID strings), got {bad:?}"));
+        }
+        filter = Some(nopaldb::EdgeFilter::ids(ids.iter().filter_map(|s| s.parse().ok())));
+    }
+    for (key, values) in edge_where.into_iter().flatten() {
+        let serde_json::Value::Array(values) = values else {
+            return Err(format!("edge_where[{key:?}] must be an array of allowed values"));
+        };
+        let cond = nopaldb::EdgeFilter::property_in(key.clone(), values.iter().map(json_to_pv));
+        filter = Some(match filter {
+            Some(f) => f.and(cond),
+            None => cond,
+        });
+    }
+    Ok(filter)
+}
+
+fn props_json(props: &nopaldb::types::Properties) -> serde_json::Value {
+    serde_json::Value::Object(props.iter().map(|(k, v)| (k.clone(), crate::tools::pv_to_json(v))).collect())
+}
 
 /// Parse a link JSON object into a `LinkSpec` for the upsert tool.
 fn parse_link_json(v: &serde_json::Value) -> Result<nopaldb::LinkSpec, String> {
@@ -146,6 +212,44 @@ pub struct ResolveAnchorsInput {
     pub pool: Option<usize>,
     /// Full-text index name, when the label has several.
     pub text_index: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RunStepInput {
+    /// Node ids (UUID strings) to step from. Repeated ids count once.
+    pub from: Vec<String>,
+    /// Relationship types to follow. Must not be empty.
+    pub edge_types: Vec<String>,
+    /// "out" (default), "in" or "both".
+    pub direction: Option<String>,
+    /// Keep only targets with one of these labels.
+    pub target_labels: Option<Vec<String>>,
+    /// Keep only targets in this set of node ids. Does not restrict `from`.
+    pub within: Option<Vec<String>>,
+    /// Follow only these edges (edge ids).
+    pub edge_ids: Option<Vec<String>>,
+    /// Follow only edges whose property is one of the values: {"key": [values]}.
+    pub edge_where: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Most distinct targets (default 100, at most 1000).
+    pub max_targets: Option<usize>,
+    /// Most edges read per source node, counting those that pass type and filter.
+    pub max_edges_per_node: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ProbeInput {
+    /// Node ids (UUID strings) of the set. Repeated ids count once.
+    pub from: Vec<String>,
+    /// "both" (default), "out" or "in".
+    pub direction: Option<String>,
+    /// Count only these edges (edge ids).
+    pub edge_ids: Option<Vec<String>>,
+    /// Count only edges whose property is one of the values: {"key": [values]}.
+    pub edge_where: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Most edges read per node; counts become lower bounds (default: no cap).
+    pub max_edges_per_node: Option<usize>,
+    /// Also count the labels of the neighbors (reads each distinct neighbor).
+    pub neighbor_labels: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -759,6 +863,165 @@ impl NopalMcpServer {
         })))
     }
 
+    #[tool(description = "One hop from a set of nodes, with a report of what was not walked. \
+        From each node in `from` (node ids), follows the edges of `edge_types` in `direction` \
+        (default \"out\") and returns {edges, targets, sources, missing_sources, rejected_by_label, \
+        rejected_by_within, truncated}. `targets` are the distinct nodes reached, in order: pass \
+        their ids as the next step's `from` to walk the graph step by step. Each entry of `sources` \
+        says what happened to a source: `edges_passed` (edges that passed type and filter), \
+        `edges_kept` (those that reached an accepted target), `ids_unread` (left by \
+        max_edges_per_node) and `expanded` (false if max_targets filled first). An empty step \
+        tells why: no edges, a filter, a cap, or a missing source. Use `probe` first to see which \
+        edge types surround the nodes.")]
+    async fn run_step(
+        &self,
+        Parameters(RunStepInput {
+            from,
+            edge_types,
+            direction,
+            target_labels,
+            within,
+            edge_ids,
+            edge_where,
+            max_targets,
+            max_edges_per_node,
+        }): Parameters<RunStepInput>,
+    ) -> Result<CallToolResult, McpError> {
+        let parsed = (|| -> Result<nopaldb::StepQuery, String> {
+            let mut q = nopaldb::StepQuery::new(parse_node_ids(&from, "from")?, edge_types);
+            q.direction = parse_direction(direction.as_deref(), nopaldb::Direction::Outgoing)?;
+            q.edge_filter = parse_edge_filter(edge_ids.as_deref(), edge_where.as_ref())?;
+            q.target_labels = target_labels;
+            q.within = within
+                .as_deref()
+                .map(|w| parse_node_ids(w, "within").map(|ids| ids.into_iter().collect()))
+                .transpose()?;
+            // Cada destino viaja con sus propiedades: se acota como las filas
+            // de `graph_query`.
+            q.max_targets = max_targets.unwrap_or(DEFAULT_TARGETS).min(MAX_TARGETS);
+            q.max_edges_per_node = max_edges_per_node;
+            Ok(q)
+        })();
+        let q = match parsed {
+            Ok(q) => q,
+            Err(e) => return Ok(tool_error(e)),
+        };
+        let report = match self.graph.run_step(q).await {
+            Ok(r) => r,
+            Err(e) => return Ok(tool_error(e)),
+        };
+        // Las aristas pueden ser más que los destinos (varias hacia el mismo):
+        // se acotan aparte y el reporte lo dice.
+        let edges_total = report.edges.len();
+        let edges: Vec<_> = report
+            .edges
+            .iter()
+            .take(MAX_ROWS)
+            .map(|e| {
+                json!({
+                    "source": e.source.to_string(),
+                    "target": e.target.to_string(),
+                    "edge_id": e.edge.id.to_string(),
+                    "edge_type": e.edge.edge_type,
+                    "properties": props_json(&e.edge.properties),
+                })
+            })
+            .collect();
+        let targets: Vec<_> = report
+            .targets
+            .iter()
+            .map(|n| json!({ "id": n.id.to_string(), "label": n.label, "properties": props_json(&n.properties) }))
+            .collect();
+        let sources: Vec<_> = report
+            .sources
+            .iter()
+            .map(|s| {
+                json!({
+                    "source": s.source.to_string(),
+                    "expanded": s.expanded,
+                    "edges_passed": s.edges_passed,
+                    "edges_kept": s.edges_kept,
+                    "ids_unread": s.ids_unread,
+                })
+            })
+            .collect();
+        let ids = |v: &[NodeId]| v.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let mut out = json!({
+            "edges": edges,
+            "targets": targets,
+            "sources": sources,
+            "missing_sources": ids(&report.missing_sources),
+            "rejected_by_label": ids(&report.rejected_by_label),
+            "rejected_by_within": ids(&report.rejected_by_within),
+            "truncated": report.truncated,
+        });
+        if edges_total > MAX_ROWS {
+            out["edges_truncated"] = json!(true);
+            out["note"] = json!(format!("{edges_total} edges; only the first {MAX_ROWS} returned"));
+        }
+        Ok(CallToolResult::structured(out))
+    }
+
+    #[tool(description = "Which relationship types surround a set of nodes. For the nodes in \
+        `from` (node ids), returns {relations, sources, missing_sources, truncated}: one row per \
+        (edge_type, direction) with `edges` (how many), `sources` (how many of the nodes have \
+        one) and `neighbors` (distinct nodes at the other end), most edges first. `direction` \
+        defaults to \"both\"; each row says \"out\" or \"in\", seen from the set. \
+        `neighbor_labels: true` adds [label, count] pairs per row (reads each neighbor). With \
+        max_edges_per_node the counts are lower bounds and `truncated` says so. Use it to pick \
+        the `edge_types` of `run_step`.")]
+    async fn probe(
+        &self,
+        Parameters(ProbeInput { from, direction, edge_ids, edge_where, max_edges_per_node, neighbor_labels }): Parameters<
+            ProbeInput,
+        >,
+    ) -> Result<CallToolResult, McpError> {
+        let parsed = (|| -> Result<nopaldb::ProbeQuery, String> {
+            let mut q = nopaldb::ProbeQuery::new(parse_node_ids(&from, "from")?);
+            q.direction = parse_direction(direction.as_deref(), nopaldb::Direction::Both)?;
+            q.edge_filter = parse_edge_filter(edge_ids.as_deref(), edge_where.as_ref())?;
+            q.max_edges_per_node = max_edges_per_node;
+            q.neighbor_labels = neighbor_labels.unwrap_or(false);
+            Ok(q)
+        })();
+        let q = match parsed {
+            Ok(q) => q,
+            Err(e) => return Ok(tool_error(e)),
+        };
+        let report = match self.graph.probe(q).await {
+            Ok(r) => r,
+            Err(e) => return Ok(tool_error(e)),
+        };
+        let relations: Vec<_> = report
+            .relations
+            .iter()
+            .map(|r| {
+                let mut row = json!({
+                    "edge_type": r.edge_type,
+                    "direction": direction_str(r.direction),
+                    "edges": r.edges,
+                    "sources": r.sources,
+                    "neighbors": r.neighbors,
+                });
+                if !r.neighbor_labels.is_empty() {
+                    row["neighbor_labels"] = json!(r.neighbor_labels);
+                }
+                row
+            })
+            .collect();
+        let sources: Vec<_> = report
+            .sources
+            .iter()
+            .map(|s| json!({ "source": s.source.to_string(), "edges_read": s.edges_read, "ids_unread": s.ids_unread }))
+            .collect();
+        Ok(CallToolResult::structured(json!({
+            "relations": relations,
+            "sources": sources,
+            "missing_sources": report.missing_sources.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            "truncated": report.truncated,
+        })))
+    }
+
     #[tool(description = "Return the graph schema: labels, edge types, node count, edge count, \
         and the property keys of each label (`properties`, label → sorted keys). \
         No arguments required.")]
@@ -915,7 +1178,8 @@ impl NopalMcpServer {
         output.push_str("  - Longitud variable: `-[:TYPE]->{1,3}` o `->{1,3}` (el `*1..3` de Cypher NO es NQL; el límite superior es obligatorio)\n");
         output.push_str("  - \"Los que no tienen…\": `where not exists((a)-[:TYPE]->(:Label))` (y `exists(...)`). Un salto: un extremo es una variable del `from`, el otro va sin nombre, `()` o `(:Label {prop: value})`; solo en el `where`\n");
         output.push_str("  - Texto: `contains`, `starts with`, `ends with` (distingue mayúsculas); nulos: `x is null`, `x is not null`; `<>` es `!=`\n");
-        output.push_str("  - Tipo de una arista: `r.type` (no `r.label`)\n\n");
+        output.push_str("  - Tipo de una arista: `r.type` (no `r.label`)\n");
+        output.push_str("  - Claves reservadas: `n.id` y `n.label` son el id y la etiqueta del nodo; `r.id`, `r.type` y `r.edge_type`, los de la arista. Una propiedad guardada con ese nombre se lee con `prop(n, 'label')`. En un patrón de lectura, `(n {id: …})` o `(n {label: …})` es error: usar `where n.id = …` o `where prop(n, 'label') = …`\n\n");
 
         for (name, rule_name, examples) in &sections {
             if let Some(ref f) = filter
@@ -1921,6 +2185,8 @@ impl ServerHandler for NopalMcpServer {
                  Start with 'schema_info' or 'schema_by_kind' to discover labels, their property keys and edge types. \
                  To find the entities a question names, use 'resolve_anchors' (full-text over their names) \
                  and check its 'discarded' candidates before walking from the anchors. \
+                 To walk from a set of nodes step by step, use 'probe' to see which edge types surround them \
+                 and 'run_step' to take one hop; a step's target ids are the next step's 'from'. \
                  Use 'graph_query' for arbitrary NQL, 'get_node'/'get_neighbors' for \
                  targeted lookup, 'find_path' for shortest paths, \
                  'run_pagerank' for influence ranking, 'similar_nodes' for \

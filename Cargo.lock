@@ -1329,9 +1329,9 @@ dependencies = [
 
 [[package]]
 name = "nopaldb"
-version = "0.11.15"
+version = "0.11.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1d630ff61d432311e436239226b1507a79919cac4785ac97589eb57bdcac376"
+checksum = "9816dfa22273f9922a8de89c9ca28d81cfeefb76a18d0330c20651636e0555dd"
 dependencies = [
  "anndists",
  "anyhow",
@@ -1362,7 +1362,7 @@ dependencies = [
 
 [[package]]
 name = "nopaldb-mcp"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "axum",

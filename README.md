@@ -82,6 +82,7 @@ Dos matices del motor: abrir la base aplica migraciones pendientes y reproduce e
 
 | nopaldb-mcp | Motor `nopaldb` | Formato de la base |
 |---|---|---|
+| 0.13.x | 0.11.16 o posterior (0.11.x) | redb |
 | 0.12.1 | 0.11.15 o posterior (0.11.x) | redb |
 | 0.12.0 | 0.11.11 o posterior (0.11.x) | redb |
 | 0.11.x | 0.11.9 o posterior (0.11.x) | redb |
@@ -112,6 +113,8 @@ nopaldb migrate /ruta/base_sled /ruta/base_redb
 - `get_node` — nodo por id (UUID) o nombre, con filtro opcional por label
 - `get_neighbors` — vecinos de un nodo (dirección y tipo de arista opcionales)
 - `find_path` — camino más corto entre dos nodos por nombre
+- `probe` — qué tipos de relación rodean a un conjunto de nodos (ids): una fila por (tipo, dirección) con cuántas aristas, desde cuántos nodos y hacia cuántos vecinos; `neighbor_labels` cuenta además las etiquetas de los vecinos. Sirve para elegir los `edge_types` de `run_step`
+- `run_step` — un salto desde un conjunto de nodos (ids) por los tipos de relación pedidos, con reporte de lo no recorrido: por origen, cuántas aristas pasaron el filtro y cuántas llegaron a un destino aceptado; los destinos descartados por `target_labels` o `within`; los orígenes que no existen. Los ids de `targets` son el `from` del paso siguiente. Filtro de aristas con `edge_ids` y `edge_where`
 
 **Escritura idempotente** (rechazadas con `--readonly`)
 

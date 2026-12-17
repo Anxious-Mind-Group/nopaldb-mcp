@@ -39,8 +39,9 @@ async fn fixture(dir: &Path) {
         graph.add_node_embedding(id, vec.to_vec(), "m").await.unwrap();
         ids.push(id);
     }
-    graph.add_edge(Edge::new(ids[0], ids[1], "CONOCE")).await.unwrap();
-    graph.add_edge(Edge::new(ids[1], ids[2], "CONOCE")).await.unwrap();
+    // `via` en las aristas, para el filtro de aristas de `run_step` y `probe`.
+    graph.add_edge(Edge::new(ids[0], ids[1], "CONOCE").with_property("via", s("escuela"))).await.unwrap();
+    graph.add_edge(Edge::new(ids[1], ids[2], "CONOCE").with_property("via", s("trabajo"))).await.unwrap();
     for (name, body) in [("d0", "riego de cactus"), ("d1", "poda de rosales")] {
         graph
             .add_node(Node::new("Doc").with_property("name", s(name)).with_property("body", s(body)))
@@ -56,9 +57,12 @@ async fn fixture(dir: &Path) {
         .unwrap();
     graph.create_index("Nota", "texto", IndexType::FullText).await.unwrap();
     // Lugares con nombres que comparten palabras, para `resolve_anchors`.
+    let mut lugares = Vec::new();
     for nombre in ["Rio Bravo", "Rio Verde", "Monte Bravo", "Valle Hondo"] {
-        graph.add_node(Node::new("Lugar").with_property("nombre", s(nombre))).await.unwrap();
+        lugares.push(graph.add_node(Node::new("Lugar").with_property("nombre", s(nombre))).await.unwrap());
     }
+    // Un segundo tipo de relación alrededor de ana, para `probe`.
+    graph.add_edge(Edge::new(ids[0], lugares[0], "VIVE_EN")).await.unwrap();
     graph.create_index("Lugar", "nombre", IndexType::FullText).await.unwrap();
     graph.import_turtle(FLORA).await.unwrap();
     graph.close().await.unwrap();
@@ -170,7 +174,7 @@ fn names(rows: &Value, key: &str) -> Vec<String> {
     v
 }
 
-const ALL_TOOLS: [&str; 23] = [
+const ALL_TOOLS: [&str; 25] = [
     "classify_node",
     "cypher_query",
     "delete_node",
@@ -184,10 +188,12 @@ const ALL_TOOLS: [&str; 23] = [
     "list_instances",
     "list_subclasses",
     "nql_syntax",
+    "probe",
     "record_episodic_event",
     "rename_project_entity",
     "resolve_anchors",
     "run_pagerank",
+    "run_step",
     "schema_by_kind",
     "schema_info",
     "search_hybrid",
@@ -332,6 +338,81 @@ fn check_read_tools(srv: &mut Server) {
     assert!(text_of(&no_ratio).contains("ratio"), "{no_ratio}");
     let no_index = srv.call_raw("resolve_anchors", json!({ "text": "ana", "label": "Persona" }));
     assert_eq!(no_index["isError"], true, "Persona no tiene índice full-text: {no_index}");
+
+    // Paso a paso: `probe` dice qué relaciones rodean a ana, `run_step` da un
+    // salto y sus `targets` son el `from` del siguiente.
+    let id_of = |srv: &mut Server, name: &str| {
+        let r = srv.call("graph_query", json!({ "query": format!("find p.id from (p:Persona) where p.name = '{name}'") }));
+        r["structuredContent"]["rows"][0]["p.id"].as_str().unwrap().to_string()
+    };
+    let ana = id_of(srv, "ana");
+    let beto = id_of(srv, "beto");
+    let pb = srv.call("probe", json!({ "from": [ana], "neighbor_labels": true }));
+    let rel = &pb["structuredContent"]["relations"];
+    let rows: Vec<_> = rel.as_array().unwrap().iter().map(|r| (r["edge_type"].clone(), r["direction"].clone(), r["edges"].clone())).collect();
+    assert_eq!(
+        rows,
+        [(json!("CONOCE"), json!("out"), json!(1)), (json!("VIVE_EN"), json!("out"), json!(1))],
+        "{pb}"
+    );
+    assert_eq!(rel[1]["neighbor_labels"], json!([["Lugar", 1]]), "{pb}");
+    assert_eq!(pb["structuredContent"]["truncated"], false, "{pb}");
+    // beto tiene CONOCE de entrada y de salida; con dirección "in" solo la de entrada.
+    let pb = srv.call("probe", json!({ "from": [beto], "direction": "in" }));
+    let rel = pb["structuredContent"]["relations"].as_array().unwrap().clone();
+    assert_eq!(rel.len(), 1, "{pb}");
+    assert_eq!((rel[0]["edge_type"].clone(), rel[0]["direction"].clone()), (json!("CONOCE"), json!("in")), "{pb}");
+    assert!(rel[0].get("neighbor_labels").is_none(), "{pb}");
+    let pb = srv.call("probe", json!({ "from": [beto], "edge_where": { "via": ["trabajo"] } }));
+    let rel = pb["structuredContent"]["relations"].as_array().unwrap().clone();
+    assert_eq!((rel.len(), rel[0]["direction"].clone()), (1, json!("out")), "{pb}");
+
+    let step = srv.call("run_step", json!({ "from": [ana], "edge_types": ["CONOCE"] }));
+    let st = &step["structuredContent"];
+    let targets = st["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 1, "{step}");
+    assert_eq!(targets[0]["properties"]["name"], "beto", "{step}");
+    assert_eq!(targets[0]["label"], "Persona", "{step}");
+    assert_eq!(st["edges"][0]["source"], json!(ana), "{step}");
+    assert_eq!(st["edges"][0]["edge_type"], "CONOCE", "{step}");
+    assert_eq!(st["edges"][0]["properties"]["via"], "escuela", "{step}");
+    assert_eq!(st["sources"][0]["edges_kept"], 1, "{step}");
+    let next = targets.iter().map(|t| t["id"].clone()).collect::<Vec<_>>();
+    let step2 = srv.call("run_step", json!({ "from": next, "edge_types": ["CONOCE"] }));
+    assert_eq!(step2["structuredContent"]["targets"][0]["properties"]["name"], "carla", "{step2}");
+    // El filtro de aristas deja el paso vacío, y el reporte dice por qué:
+    // la arista existe (`edges_passed` = 0 por el filtro, no por falta de aristas).
+    let empty = srv.call("run_step", json!({ "from": [beto], "edge_types": ["CONOCE"], "edge_where": { "via": ["escuela"] } }));
+    let st = &empty["structuredContent"];
+    assert_eq!(st["targets"], json!([]), "{empty}");
+    assert_eq!(st["sources"][0]["edges_passed"], 0, "{empty}");
+    // `target_labels` descarta a beto y lo reporta; `within` igual.
+    let lab = srv.call("run_step", json!({ "from": [ana], "edge_types": ["CONOCE", "VIVE_EN"], "target_labels": ["Lugar"] }));
+    let st = &lab["structuredContent"];
+    assert_eq!(st["targets"][0]["properties"]["nombre"], "Rio Bravo", "{lab}");
+    assert_eq!(st["rejected_by_label"], json!([beto]), "{lab}");
+    assert_eq!(st["sources"][0]["edges_passed"], 2, "{lab}");
+    assert_eq!(st["sources"][0]["edges_kept"], 1, "{lab}");
+    let win = srv.call("run_step", json!({ "from": [ana], "edge_types": ["CONOCE"], "within": [] }));
+    assert_eq!(win["structuredContent"]["rejected_by_within"], json!([beto]), "{win}");
+    // De vuelta con "in"; un id que no existe va a `missing_sources`.
+    let ghost = uuid::Uuid::new_v4().to_string();
+    let back = srv.call("run_step", json!({ "from": [beto, ghost], "edge_types": ["CONOCE"], "direction": "in" }));
+    let st = &back["structuredContent"];
+    assert_eq!(st["targets"][0]["properties"]["name"], "ana", "{back}");
+    assert_eq!(st["missing_sources"], json!([ghost]), "{back}");
+    // Errores que nombran el arreglo.
+    for (tool, args, needle) in [
+        ("run_step", json!({ "from": ["beto"], "edge_types": ["CONOCE"] }), "UUID"),
+        ("run_step", json!({ "from": [ana], "edge_types": [] }), "edge_types"),
+        ("run_step", json!({ "from": [ana], "edge_types": ["CONOCE"], "direction": "up" }), "direction"),
+        ("run_step", json!({ "from": [ana], "edge_types": ["CONOCE"], "edge_where": { "via": "escuela" } }), "array"),
+        ("probe", json!({ "from": [ana], "edge_ids": ["x"] }), "edge_ids"),
+    ] {
+        let r = srv.call_raw(tool, args.clone());
+        assert_eq!(r["isError"], true, "{tool} {args}: {r}");
+        assert!(text_of(&r).contains(needle), "{tool} {args}: {r}");
+    }
 
     // Ontología.
     let c = srv.call("classify_node", json!({ "name": "roble", "class": "Planta" }));
